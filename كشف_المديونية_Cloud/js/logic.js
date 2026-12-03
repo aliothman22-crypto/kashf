@@ -490,3 +490,121 @@ export function groupInvoicesByCustomer(invoices) {
   for (const list of m.values()) list.sort((a, b) => (a.date || "").localeCompare(b.date || "") || a.invoice - b.invoice);
   return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0], "ar"));
 }
+
+// ---------------------------------------------------------------- الربط مع "دفتر الحسابات"
+// أسماء الأعمدة الشائعة في ملفات تصدير تطبيقات دفتر الحسابات
+export const LEDGER_FIELDS = {
+  customer: { label: "اسم الزبون", names: ["الاسم", "اسم العميل", "اسم الزبون", "العميل", "الزبون", "الحساب", "اسم الحساب", "name", "customer"] },
+  date: { label: "التاريخ", names: ["التاريخ", "تاريخ", "date"] },
+  credit: { label: "له (تسديد)", names: ["له", "دائن", "مدفوع", "المدفوع", "قبض", "مقبوض", "واصل", "credit"] },
+  debit: { label: "عليه (دين)", names: ["عليه", "مدين", "دين", "debit"] },
+  amount: { label: "المبلغ (عمود واحد)", names: ["المبلغ", "القيمة", "amount"] },
+  kind: { label: "نوع الحركة", names: ["النوع", "نوع الحركة", "نوع العملية", "الحركة", "type"] },
+  note: { label: "البيان", names: ["البيان", "التفاصيل", "الوصف", "ملاحظات", "ملاحظة", "note", "details"] },
+};
+const PAY_WORDS = ["تسديد", "دفعة", "قبض", "مقبوض", "واصل", "استلام", "له", "سداد"];
+
+export function detectLedgerColumns(rows) {
+  for (let r = 0; r < Math.min(rows.length, 10); r++) {
+    const vals = (rows[r] || []).map(norm);
+    const map = {};
+    for (const [key, f] of Object.entries(LEDGER_FIELDS)) {
+      const i = vals.findIndex((v, j) => v && !Object.values(map).includes(j) && f.names.some((n) => norm(n) === v));
+      if (i >= 0) map[key] = i;
+    }
+    if (map.customer !== undefined && (map.credit !== undefined || map.amount !== undefined)) return { headerRow: r, map };
+  }
+  return { headerRow: 0, map: {} };
+}
+
+// صفوف الدفتر بعد صف العناوين؛ map: رقم العمود لكل حقل
+export function parseLedgerRows(rows, headerRow, map) {
+  const g = (row, k) => (map[k] === undefined || map[k] === null || map[k] < 0 ? undefined : row[map[k]]);
+  const out = [];
+  for (let r = headerRow + 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    const customer = String(g(row, "customer") ?? "").trim();
+    if (!customer) continue;
+    const credit = toNumber(g(row, "credit")) ?? 0;
+    const debit = toNumber(g(row, "debit")) ?? 0;
+    const amount = toNumber(g(row, "amount"));
+    const kind = String(g(row, "kind") ?? "").trim();
+    const note = String(g(row, "note") ?? "").trim();
+    // التسديد: عمود "له" إن وُجد، وإلا المبلغ عندما يدل نوع الحركة أو البيان على تسديد
+    let pay = 0;
+    if (map.credit !== undefined && map.credit >= 0) pay = credit;
+    else if (amount !== null) {
+      const text = norm(kind + " " + note);
+      if (PAY_WORDS.some((w) => text.includes(norm(w)))) pay = Math.abs(amount);
+    }
+    out.push({ row: r + 1, customer, date: toDate(g(row, "date")), pay, debit, amount, kind, note });
+  }
+  return out;
+}
+
+// مطابقة اسم الزبون في الدفتر مع أسماء البرنامج: تطابق تام بعد التوحيد، ثم احتواء فريد
+export function matchCustomer(name, ourNames) {
+  const n = norm(name);
+  if (!n) return null;
+  const exact = ourNames.filter((c) => norm(c) === n);
+  if (exact.length === 1) return exact[0];
+  const partial = ourNames.filter((c) => { const m = norm(c); return m.includes(n) || n.includes(m); });
+  return partial.length === 1 ? partial[0] : null;
+}
+
+// تحويل حركات "له" إلى تسديدات: ربط الزبون، واستخراج رقم القائمة من البيان إن كان من قوائم نفس الزبون
+export function ledgerPayments(entries, ourNames, docsByInvoice, fileName) {
+  const seen = new Map();
+  const rows = [];
+  for (const e of entries) {
+    if (!(e.pay > 0)) continue;
+    const customer = matchCustomer(e.customer, ourNames);
+    let invoice = null;
+    if (customer) {
+      const nums = (translateDigits(e.note).match(/\d+/g) || []).map(Number);
+      invoice = nums.find((x) => docsByInvoice.has(x) && docsByInvoice.get(x).customer === customer) ?? null;
+    }
+    const basis0 = `ledger|${norm(e.customer)}|${e.date}|${e.pay}|${norm(e.note)}`;
+    const k = (seen.get(basis0) || 0) + 1;
+    seen.set(basis0, k);
+    rows.push({
+      ledgerName: e.customer, customer, invoice, date: e.date, paid: e.pay, discount: 0,
+      receipt: "", note: e.note ? "دفتر الحسابات: " + e.note : "دفتر الحسابات",
+      source: `دفتر الحسابات: ${fileName} صف ${e.row}`, basis: `${basis0}|#${k}`,
+      status: !customer ? "زبون غير معروف" : invoice ? `مرتبط بالقائمة ${invoice}` : "على الحساب",
+    });
+  }
+  return rows;
+}
+
+// حركات كل زبون بصيغة دفتر الحسابات (عليه / له / الرصيد). الرصيد النهائي = صافي المديونية في البرنامج.
+export function ledgerExport(result) {
+  const byCustomer = new Map();
+  const add = (c, m) => { if (!byCustomer.has(c)) byCustomer.set(c, []); byCustomer.get(c).push(m); };
+  const docOf = new Map(result.rows.map((r) => [r.invoice, r]));
+  for (const r of result.rows) {
+    add(r.customer, { date: r.date || r.reportDate, note: `قائمة رقم ${r.invoice}`, debit: r.value, credit: 0, order: 0 });
+    if (r.returns) add(r.customer, { date: r.date || r.reportDate, note: `مرتجع - قائمة ${r.invoice}`, debit: 0, credit: r.returns, order: 1 });
+    if (r.paid) add(r.customer, { date: r.reportDate, note: `مسدد حسب الكشف - قائمة ${r.invoice}`, debit: 0, credit: r.paid, order: 2 });
+  }
+  for (const p of result.payments || []) {
+    const d = p.invoice !== null && p.invoice !== undefined ? docOf.get(p.invoice) : null;
+    if (d) {
+      const eff = p.date || p.imported || "9999-12-31";
+      if (!(eff > d.reportDate)) continue;   // محسوب أصلاً ضمن "المسدد حسب الكشف"
+      const ref = `قائمة ${p.invoice}` + (p.receipt ? ` - وصل ${p.receipt}` : "");
+      if (p.paid) add(d.customer, { date: p.date, note: `تسديد - ${ref}`, debit: 0, credit: p.paid, order: 3 });
+      if (p.discount) add(d.customer, { date: p.date, note: `خصم - ${ref}`, debit: 0, credit: p.discount, order: 4 });
+    } else if ((p.invoice === null || p.invoice === undefined) && p.customer && result.customers.some((c) => c.customer === p.customer)) {
+      add(p.customer, { date: p.date, note: "تسديد على الحساب" + (p.receipt ? ` - وصل ${p.receipt}` : ""), debit: 0, credit: p.paid + p.discount, order: 3 });
+    }
+  }
+  const out = [];
+  for (const [customer, moves] of [...byCustomer.entries()].sort((a, b) => a[0].localeCompare(b[0], "ar"))) {
+    moves.sort((a, b) => (a.date || "").localeCompare(b.date || "") || a.order - b.order);
+    let bal = 0;
+    for (const m of moves) { bal += m.debit - m.credit; m.balance = bal; }
+    out.push({ customer, moves, balance: bal });
+  }
+  return out;
+}

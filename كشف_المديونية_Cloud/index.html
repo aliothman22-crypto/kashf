@@ -34,7 +34,10 @@
   tr.total td { background:var(--light); font-weight:bold; }
   tr.group td { background:#eef3f8; font-weight:bold; text-align:right; }
   button.small-pdf { background:#fff; color:var(--blue); border:1px solid var(--blue); padding:2px 8px; border-radius:4px; cursor:pointer; margin-right:8px; font-weight:normal; }
-  #odSummary, #invSummary { font-weight:bold; color:var(--blue); }
+  #odSummary, #invSummary, #lgSummary { font-weight:bold; color:var(--blue); }
+  .hint { color:#555; font-size:13px; margin:4px 0 8px; }
+  #lgMap label { display:flex; flex-direction:column; font-size:12px; gap:2px; }
+  #lgMap select { padding:4px; min-width:130px; }
   button.inv-link { background:none; border:0; padding:0; color:#0563C1; text-decoration:underline; cursor:pointer; font:inherit; }
   .inv-card { border:1px solid var(--line); border-radius:6px; padding:10px; margin-bottom:12px; background:#fff; }
   .inv-card .inv-head { display:flex; gap:18px; flex-wrap:wrap; align-items:center; font-weight:bold; margin-bottom:6px; }
@@ -145,6 +148,23 @@
       </div>
       <p id="odSummary"></p>
       <div id="odTable" class="table-wrap"></div>
+    </section>
+
+    <section id="ledgerSection">
+      <h2>الربط مع دفتر الحسابات</h2>
+      <p class="hint">من التطبيق إلى البرنامج: صدّر حركات الزبائن من تطبيق "دفتر الحسابات" (Excel أو CSV) ثم اقرأه هنا. حركات "له" تُحفظ كتسديدات بعد المعاينة.</p>
+      <div class="toolbar">
+        <input id="lgFile" type="file" accept=".xlsx,.xls,.xlsm,.csv">
+        <button id="lgRead" class="primary">قراءة ملف الدفتر</button>
+        <button id="lgExport">تصدير إلى دفتر الحسابات (Excel)</button>
+      </div>
+      <div id="lgMapBox" hidden>
+        <p class="hint">الأعمدة التي تعرّف عليها البرنامج (غيّرها إن لم تكن صحيحة):</p>
+        <div id="lgMap" class="toolbar"></div>
+      </div>
+      <p id="lgSummary"></p>
+      <div id="lgPreview" class="table-wrap"></div>
+      <p><button id="lgSave" class="primary" hidden>حفظ التسديدات المطابقة</button></p>
     </section>
 
     <section id="invSection">

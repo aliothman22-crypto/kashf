@@ -8,7 +8,8 @@ import { parseDebtSheet, parsePaymentSheet, paymentBasis, computeBalances,
          customerStatement, statementRows, sheetName, STATEMENT_HEADERS, PAYMENT_HEADERS,
          overdueInvoices, OVERDUE_HEADERS, isInvoiceDetailsSheet, parseInvoiceDetailsSheet,
          ITEM_HEADERS, itemRow, invoiceLink, customerInvoicesRows, groupInvoicesByCustomer,
-         parseInvoiceHeadersSheet, mergeInvoiceHeaders } from "./logic.js";
+         parseInvoiceHeadersSheet, mergeInvoiceHeaders, LEDGER_FIELDS, detectLedgerColumns,
+         parseLedgerRows, ledgerPayments, ledgerExport, norm } from "./logic.js";
 
 // ---- إعدادات المشروع (kasf-b98a2). apiKey و appId و messagingSenderId من تطبيق الويب في Firebase.
 const firebaseConfig = {
@@ -25,7 +26,7 @@ const XLSX_CDN = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/xlsx.mjs";
 const $ = (id) => document.getElementById(id);
 
 // رقم الإصدار (يظهر في رأس الصفحة، ونفسه في ملف APK و EXE)
-export const APP_VERSION = "1.4.1";
+export const APP_VERSION = "1.5.0";
 $("version").textContent = "الإصدار " + APP_VERSION;
 
 const app = initializeApp(firebaseConfig);
@@ -823,4 +824,141 @@ $("detImportBtn").addEventListener("click", async () => {
   } finally {
     $("detImportBtn").disabled = false;
   }
+});
+
+// ---------------------------------------------------------------- الربط مع دفتر الحسابات
+let ledger = null;   // { file, rows, headerRow, map, preview }
+
+function ledgerNames() {
+  const set = new Set(current.rows.map((r) => r.customer));
+  if (current.invoices) for (const inv of current.invoices.values()) set.add(inv.customer);
+  return [...set];
+}
+
+// تسديد موجود بنفس الزبون/القائمة والتاريخ والمبلغ = مكرر محتمل
+function probableDuplicate(p) {
+  return current.payments.some((q) =>
+    q.date === p.date && Math.abs((q.paid || 0) - p.paid) < 0.5 &&
+    ((p.invoice !== null && q.invoice === p.invoice) ||
+     (p.invoice === null && (q.invoice === null || q.invoice === undefined) && q.customer === p.customer)) &&
+    !String(q.source || "").startsWith("دفتر الحسابات"));
+}
+
+function renderLedgerMap() {
+  const headers = (ledger.rows[ledger.headerRow] || []).map((h, i) => String(h || "").trim() || `عمود ${i + 1}`);
+  $("lgMap").innerHTML = "";
+  for (const [key, f] of Object.entries(LEDGER_FIELDS)) {
+    const lab = el("label", f.label);
+    const sel = document.createElement("select");
+    sel.dataset.key = key;
+    sel.appendChild(new Option("— غير موجود —", "-1"));
+    headers.forEach((h, i) => sel.appendChild(new Option(h, String(i))));
+    sel.value = String(ledger.map[key] ?? -1);
+    sel.addEventListener("change", () => {
+      const v = parseInt(sel.value, 10);
+      if (v < 0) delete ledger.map[key]; else ledger.map[key] = v;
+      renderLedgerPreview();
+    });
+    lab.appendChild(sel);
+    $("lgMap").appendChild(lab);
+  }
+  $("lgMapBox").hidden = false;
+}
+
+function renderLedgerPreview() {
+  $("lgPreview").innerHTML = "";
+  if (ledger.map.customer === undefined || (ledger.map.credit === undefined && ledger.map.amount === undefined)) {
+    $("lgSummary").textContent = "اختر عمود اسم الزبون، وعمود \"له\" أو عمود المبلغ.";
+    $("lgSave").hidden = true;
+    return;
+  }
+  const entries = parseLedgerRows(ledger.rows, ledger.headerRow, ledger.map);
+  const docsBy = new Map(current.rows.map((r) => [r.invoice, r]));
+  const preview = ledgerPayments(entries, ledgerNames(), docsBy, ledger.file);
+  for (const p of preview) {
+    p.duplicate = p.customer ? probableDuplicate(p) : false;
+    if (p.duplicate) p.status = "تسديد مكرر محتمل (موجود مسبقاً)";
+  }
+  ledger.preview = preview;
+  const ok = preview.filter((p) => p.customer && !p.duplicate);
+  $("lgSummary").textContent = `${entries.length} حركة في الملف، منها ${preview.length} تسديد (له). ` +
+    `جاهز للحفظ: ${ok.length} بمجموع ${fmt(ok.reduce((a, p) => a + p.paid, 0))}. ` +
+    `زبائن غير معروفين: ${preview.filter((p) => !p.customer).length}، مكرر محتمل: ${preview.filter((p) => p.duplicate).length}.`;
+  const t = table(["التاريخ", "الاسم في الدفتر", "الزبون في البرنامج", "المبلغ", "البيان", "الحالة"],
+    preview.map((p) => [p.date || "", p.ledgerName, p.customer || "—", fmt(p.paid), p.note.replace(/^دفتر الحسابات: ?/, ""), p.status]));
+  t.querySelectorAll("tbody tr").forEach((tr, i) => {
+    const p = preview[i];
+    tr.lastChild.className = !p.customer || p.duplicate ? "bad-link" : "ok-link";
+  });
+  $("lgPreview").appendChild(t);
+  $("lgSave").hidden = ok.length === 0;
+}
+
+$("lgRead").addEventListener("click", async () => {
+  const f = $("lgFile").files[0];
+  if (!f) { alert("اختر ملف دفتر الحسابات أولاً"); return; }
+  try {
+    if (!XLSX) XLSX = await import(XLSX_CDN);
+    const sheets = await sheetRowsOf(f);
+    // الورقة التي تحتوي عمود الاسم وعمود له/المبلغ، وإلا الأولى
+    let pick = sheets[0], det = detectLedgerColumns(sheets[0].rows);
+    for (const sh of sheets) {
+      const d = detectLedgerColumns(sh.rows);
+      if (d.map.customer !== undefined) { pick = sh; det = d; break; }
+    }
+    ledger = { file: f.name, rows: pick.rows, headerRow: det.headerRow, map: { ...det.map }, preview: [] };
+    renderLedgerMap();
+    renderLedgerPreview();
+  } catch (err) {
+    $("lgSummary").textContent = "تعذر قراءة الملف: " + err.message;
+  }
+});
+
+$("lgSave").addEventListener("click", async () => {
+  const ok = (ledger?.preview || []).filter((p) => p.customer && !p.duplicate);
+  if (ok.length === 0) return;
+  if (!confirm(`حفظ ${ok.length} تسديد من دفتر الحسابات بمجموع ${fmt(ok.reduce((a, p) => a + p.paid, 0))}؟`)) return;
+  $("lgSave").disabled = true;
+  try {
+    const existing = new Set((await getDocs(collection(db, "payments"))).docs.map((x) => x.id));
+    const batch = writeBatch(db);
+    let added = 0;
+    for (const p of ok) {
+      const id = await sha256Hex(p.basis);
+      if (existing.has(id)) continue;
+      added++;
+      batch.set(doc(db, "payments", id), {
+        invoice: p.invoice, customer: p.customer, date: p.date, receipt: "", paid: p.paid, discount: 0,
+        note: p.note, source: p.source, imported: todayIso(),
+      });
+    }
+    await batch.commit();
+    $("lgSummary").textContent = `تم حفظ ${added} تسديد جديد من دفتر الحسابات` +
+      (ok.length - added ? `، و ${ok.length - added} محفوظة مسبقاً (لم تتكرر).` : ".");
+    $("lgPreview").innerHTML = "";
+    $("lgSave").hidden = true;
+    await refresh();
+  } catch (err) {
+    $("lgSummary").textContent = "تعذر الحفظ: " + err.message;
+  } finally {
+    $("lgSave").disabled = false;
+  }
+});
+
+// من البرنامج إلى الدفتر: حركات كل زبون (عليه / له / الرصيد) + الأرصدة
+$("lgExport").addEventListener("click", async () => {
+  if (!current) return;
+  const xl = await xlsxLib();
+  const groups = ledgerExport(current);
+  const moves = [["الاسم", "التاريخ", "البيان", "عليه", "له", "الرصيد"]];
+  for (const g of groups) for (const m of g.moves) moves.push([g.customer, m.date || "", m.note, m.debit || "", m.credit || "", m.balance]);
+  const balances = [["الاسم", "الرصيد (عليه)"], ...groups.map((g) => [g.customer, g.balance])];
+  const wb = xl.utils.book_new();
+  const ws1 = xl.utils.aoa_to_sheet(moves);
+  ws1["!cols"] = [44, 12, 40, 14, 14, 15].map((w) => ({ wch: w }));
+  const ws2 = xl.utils.aoa_to_sheet(balances);
+  ws2["!cols"] = [44, 16].map((w) => ({ wch: w }));
+  xl.utils.book_append_sheet(wb, ws1, "الحركات");
+  xl.utils.book_append_sheet(wb, ws2, "الأرصدة");
+  saveWorkbook(xl, wb, `دفتر الحسابات - تصدير ${todayIso()}.xlsx`);
 });
