@@ -1,0 +1,20 @@
+# مفاتيح التوقيع وكلمات المرور - لا تُرفع أبداً
+signing/
+*.jks
+*.keystore
+keystore-password.txt
+
+# ملفات البناء الكبيرة
+dist/
+bin/
+obj/
+build/
+.buildozer/
+__pycache__/
+node_modules/
+*.exe
+
+# إعدادات محلية وبيانات الزبائن
+إعدادات.json
+الإخراج/
+*.pdf
