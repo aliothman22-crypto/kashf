@@ -1,0 +1,14 @@
+rules_version = '2';
+// لا يُسمح إلا لحساب المالك (UID) بالقراءة والكتابة.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner() {
+      return request.auth != null && request.auth.uid == "MmhCKVWbToMLFNndzujnq2Zqg4f1";
+    }
+    match /statements/{id} { allow read, write: if isOwner(); }
+    match /documents/{id}  { allow read, write: if isOwner(); }
+    match /payments/{id}   { allow read, write: if isOwner(); }
+    match /invoices/{id}   { allow read, write: if isOwner(); }
+    match /{document=**}   { allow read, write: if false; }
+  }
+}
